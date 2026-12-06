@@ -25,11 +25,13 @@ A especificação completa está em [`docs/proposta.md`](docs/proposta.md).
 6. [Observabilidade](#observabilidade)
 7. [Pré-requisitos](#pré-requisitos)
 8. [Como executar](#como-executar)
-   - [Executar com Docker Compose (opcional)](#executar-com-docker-compose-opcional)
-9. [Fluxo rápido com curl](#fluxo-rápido-com-curl)
-10. [Testes](#testes)
-11. [Estrutura de pacotes](#estrutura-de-pacotes)
-12. [Referências](#referências)
+9. [Execução via Docker Compose](#execução-via-docker-compose)
+10. [Como testar a aplicação](#como-testar-a-aplicação)
+    - [Testes automatizados](#testes-automatizados)
+    - [Roteiro de teste ponta a ponta (API REST via `curl`)](#roteiro-de-teste-ponta-a-ponta-api-rest-via-curl)
+11. [Teste de tolerância a falhas](#teste-de-tolerância-a-falhas)
+12. [Estrutura de pacotes](#estrutura-de-pacotes)
+13. [Referências](#referências)
 
 ---
 
@@ -198,6 +200,8 @@ Content-Type: application/json
 {"status":503,"mensagem":"Servico de atletas indisponivel; nao foi possivel validar o atleta 1","timestamp":"2026-12-06T10:15:30.123"}
 ```
 
+O passo a passo para reproduzir esse comportamento está em [Teste de tolerância a falhas](#teste-de-tolerância-a-falhas).
+
 ---
 
 ## Observabilidade
@@ -251,8 +255,8 @@ Nível padrão `INFO` (global e para `br.edu.ifrs.qualiflying`); para depuraçã
 
 - **JDK 21** (`java -version`).
 - **Maven não é necessário**: cada módulo inclui o Maven Wrapper (`mvnw` / `mvnw.cmd`).
-- `curl` (opcional, para o fluxo de exemplo) e, no Linux/macOS/Git Bash, `jq` ajuda a extrair o token.
-- **Docker + Docker Compose v2** (opcional, apenas para a [execução via containers](#executar-com-docker-compose-opcional)).
+- `curl` (para o roteiro de teste) e, no Linux/macOS/Git Bash, `jq` ajuda a extrair o token.
+- **Docker + Docker Compose v2** (opcional, apenas para a [execução via containers](#execução-via-docker-compose)).
 
 ---
 
@@ -308,13 +312,18 @@ Exemplo (PowerShell):
 $env:TREINAMENTOS_API_URL="http://localhost:8082"; .\mvnw.cmd quarkus:dev
 ```
 
-### Executar com Docker Compose (opcional)
+---
 
-Como alternativa aos três terminais, o [`docker-compose.yml`](docker-compose.yml) da raiz sobe os três serviços
-em containers, usando o `src/main/docker/Dockerfile.jvm` de cada módulo.
+## Execução via Docker Compose
 
-**1. Empacotar os módulos** — o `Dockerfile.jvm` copia o conteúdo de `target/quarkus-app`, que precisa existir
-antes do build das imagens:
+O [`docker-compose.yml`](docker-compose.yml) da raiz sobe os três microsserviços em containers (modo JVM), usando
+o `src/main/docker/Dockerfile.jvm` de cada módulo. As portas publicadas são as mesmas da execução local:
+`ms-atletas` → `8081`, `ms-treinamentos` → `8082` e `ms-desempenho` → `8083`.
+
+### 1. Compilar os três módulos
+
+O `Dockerfile.jvm` copia o conteúdo de `target/quarkus-app`, que precisa existir **antes** do build das imagens.
+Caso os módulos ainda não tenham sido empacotados (ou o código tenha sido alterado), execute a partir da raiz:
 
 ```bash
 (cd ms-atletas      && ./mvnw package -DskipTests)
@@ -323,21 +332,40 @@ antes do build das imagens:
 ```
 
 ```powershell
+# Windows (PowerShell)
 foreach ($m in "ms-atletas","ms-treinamentos","ms-desempenho") { Push-Location $m; .\mvnw.cmd package -DskipTests; Pop-Location }
 ```
 
-**2. Construir as imagens e subir os containers** (a partir da raiz do projeto):
+### 2. Subir o ambiente completo
 
 ```bash
-docker compose up --build        # em primeiro plano, com os logs dos três serviços
-docker compose up --build -d     # ou em segundo plano
-docker compose logs -f           # acompanhar os logs
-docker compose down              # parar e remover os containers
+docker compose up -d --build
 ```
 
-As portas publicadas são as mesmas da execução local (`8081`, `8082` e `8083`), então o
-[fluxo rápido com curl](#fluxo-rápido-com-curl) funciona sem alterações. Dentro da rede do Docker, os REST Clients
-usam os **nomes dos serviços** em vez de `localhost`:
+O `--build` reconstrói as imagens a partir dos artefatos gerados no passo anterior; o `-d` executa os containers
+em segundo plano. Os serviços sobem na ordem `ms-atletas → ms-treinamentos → ms-desempenho` (`depends_on`).
+
+### 3. Verificar o status e acompanhar os logs
+
+```bash
+docker compose ps                       # os três containers devem aparecer com STATUS "Up"
+docker compose logs -f                  # logs dos três serviços (Ctrl+C para sair)
+docker compose logs -f ms-desempenho    # logs de um serviço específico
+curl -s http://localhost:8081/q/health  # health check (repita com 8082 e 8083)
+```
+
+### 4. Encerrar o ambiente
+
+```bash
+docker compose down
+```
+
+O comando para e remove os containers e a rede criada pelo Compose. Como os bancos H2 são **em memória**, todos os
+dados cadastrados são descartados.
+
+### Configuração da rede
+
+Dentro da rede do Docker, os REST Clients usam os **nomes dos serviços** em vez de `localhost`:
 
 | Serviço | Variável | Valor no compose |
 |---|---|---|
@@ -345,88 +373,213 @@ usam os **nomes dos serviços** em vez de `localhost`:
 | `ms-desempenho` | `TREINAMENTOS_API_URL` | `http://ms-treinamentos:8082` |
 
 Cada container também recebe `QUARKUS_HTTP_PORT` com a sua porta (o `EXPOSE 8080` do `Dockerfile.jvm` gerado pelo
-Quarkus é apenas informativo). `JWT_ISSUER` e `QUALIFLYING_LOG_LEVEL` são repassados aos três containers e podem ser definidos no shell ou num
-arquivo `.env` na raiz (ex.: `QUALIFLYING_LOG_LEVEL=DEBUG docker compose up`).
-
-> Após alterar o código, rode novamente o `package` do módulo antes de `docker compose up --build`.
-> Para observar a resiliência, use `docker compose stop ms-treinamentos` e repita o passo 9 do fluxo com curl
-> (`docker compose start ms-treinamentos` para voltar).
+Quarkus é apenas informativo). `JWT_ISSUER` e `QUALIFLYING_LOG_LEVEL` são repassados aos três containers e podem ser
+definidos no shell ou num arquivo `.env` na raiz (ex.: `QUALIFLYING_LOG_LEVEL=DEBUG docker compose up -d --build`).
 
 ---
 
-## Fluxo rápido com curl
+## Como testar a aplicação
 
-Não há usuários pré-cadastrados (os bancos começam vazios). O fluxo abaixo cria um treinador (rota pública),
-um atleta, uma prova, um plano, um treino e registra uma sessão. Os ids assumem bancos recém-criados (todos `1`).
+### Testes automatizados
+
+Cada módulo tem testes `@QuarkusTest` (JUnit 5 + REST Assured) e testes de unidade. Execute em cada serviço:
 
 ```bash
-# 1. Cadastrar treinador (público)
-curl -s -X POST http://localhost:8081/treinadores -H "Content-Type: application/json" \
-  -d '{"nome":"Carla Treinadora","email":"carla@qualiflying.com","senha":"senha123","especialidade":"Maratona"}'
+(cd ms-atletas      && ./mvnw test)
+(cd ms-treinamentos && ./mvnw test)
+(cd ms-desempenho   && ./mvnw test)
+```
 
-# 2. Login do treinador
-TOKEN_TREINADOR=$(curl -s -X POST http://localhost:8081/auth/login -H "Content-Type: application/json" \
-  -d '{"email":"carla@qualiflying.com","senha":"senha123"}' | jq -r .token)
+```powershell
+# Windows (PowerShell)
+foreach ($m in "ms-atletas","ms-treinamentos","ms-desempenho") { Push-Location $m; .\mvnw.cmd test; Pop-Location }
+```
 
-# 3. Treinador cadastra um atleta
-curl -s -X POST http://localhost:8081/atletas -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN_TREINADOR" \
-  -d '{"nome":"Joao Corredor","email":"joao@qualiflying.com","senha":"senha123","dataNascimento":"1995-04-10","peso":70.5,"altura":1.78,"nivel":"INTERMEDIARIO","objetivo":"Correr 21 km"}'
+Os testes **não** exigem os outros serviços nem o Docker no ar: sobem em portas próprias (`18081`, `18082`,
+`18083`), as integrações via REST Client são simuladas (`@InjectMock`/Mockito) e os tokens JWT de teste são
+assinados com a chave privada disponível apenas em `src/test/resources` (`%test.smallrye.jwt.sign.key.location`).
 
-# 4. Treinador cria uma prova (ms-treinamentos)
-curl -s -X POST http://localhost:8082/provas -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN_TREINADOR" \
-  -d '{"nome":"Meia Maratona de Porto Alegre","data":"2027-06-13","distancia":21.1,"local":"Porto Alegre","objetivo":"Sub 1h45"}'
+### Roteiro de teste ponta a ponta (API REST via `curl`)
 
-# 5. Treinador cria um plano para o atleta 1 (valida o atleta no ms-atletas via REST Client)
-curl -s -X POST http://localhost:8082/planos -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN_TREINADOR" \
-  -d '{"atletaId":1,"provaId":1,"nome":"Ciclo Meia 2027","objetivo":"Base aerobica","dataInicio":"2027-01-04","dataFim":"2027-06-13"}'
+Pré-condição: ambiente no ar ([Docker Compose](#execução-via-docker-compose) ou [execução local](#como-executar)),
+com bancos recém-criados — por isso todos os ids gerados são `1`.
 
-# 6. Treinador prescreve um treino no plano 1
-curl -s -X POST http://localhost:8082/treinos -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN_TREINADOR" \
+O roteiro evidencia a **separação de perfis JWT**:
+
+| Token | Obtido no passo | Perfil (`groups`) | Usado para |
+|---|---|---|---|
+| `<TOKEN_TREINADOR>` | 2 | `TREINADOR` | cadastrar atleta, prova, plano e treino (passos 3–4) |
+| `<TOKEN_ATLETA>` | 5 | `ATLETA` | registrar sessão e consultar o resumo (passo 6) |
+
+Substitua `<TOKEN_TREINADOR>` e `<TOKEN_ATLETA>` pelo valor do campo `token` retornado pelo respectivo login.
+
+> **Windows:** execute os comandos no **Git Bash** (ou WSL). No PowerShell, `curl` é um alias de
+> `Invoke-WebRequest` e as aspas simples do JSON não são tratadas da mesma forma; use `curl.exe` com o JSON
+> escapado, se necessário.
+
+**1. Cadastro de treinador** — rota pública (bootstrap do primeiro usuário):
+
+```bash
+curl -i -X POST http://localhost:8081/treinadores \
+  -H "Content-Type: application/json" \
+  -d '{"nome":"Carla Treinadora","email":"carla@qualiflying.com","senha":"senha123","especialidade":"Corrida de Rua"}'
+```
+
+Esperado: `201 Created`.
+
+**2. Login do treinador** → `<TOKEN_TREINADOR>`:
+
+```bash
+curl -s -X POST http://localhost:8081/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"carla@qualiflying.com","senha":"senha123"}'
+```
+
+Esperado: `200 OK` com `{"token":"eyJ...","tipo":"Bearer","expiresIn":...,"role":"TREINADOR","usuarioId":1}`.
+
+**3. Cadastro de atleta** — exige `<TOKEN_TREINADOR>`:
+
+```bash
+curl -i -X POST http://localhost:8081/atletas \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <TOKEN_TREINADOR>" \
+  -d '{"nome":"Joao Corredor","email":"joao@qualiflying.com","senha":"senha123","peso":70.5,"altura":1.78,"objetivo":"Correr 21 km","nivel":"INTERMEDIARIO"}'
+```
+
+Esperado: `201 Created` (atleta `id = 1`). Sem token: `401`; com token de `ATLETA`: `403`.
+
+**4. Criação de prova, plano e treino** (`ms-treinamentos`) — todos com `<TOKEN_TREINADOR>`:
+
+```bash
+# 4.1 Prova
+curl -i -X POST http://localhost:8082/provas \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <TOKEN_TREINADOR>" \
+  -d '{"nome":"Meia Maratona de Porto Alegre","data":"2027-06-13","distancia":21.1,"local":"Porto Alegre"}'
+
+# 4.2 Plano de treinamento (o ms-treinamentos valida o atleta 1 no ms-atletas via REST Client;
+#     o treinadorId não vai no corpo: é obtido do claim "sub" do JWT do treinador)
+curl -i -X POST http://localhost:8082/planos \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <TOKEN_TREINADOR>" \
+  -d '{"nome":"Ciclo Meia 2027","objetivo":"Preparacao inicial","dataInicio":"2027-01-04","dataFim":"2027-06-13","atletaId":1,"provaId":1}'
+
+# 4.3 Treino prescrito no plano 1
+curl -i -X POST http://localhost:8082/treinos \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <TOKEN_TREINADOR>" \
   -d '{"planoId":1,"data":"2027-01-05","tipo":"RODAGEM","distancia":8.0,"duracao":48,"paceAlvo":"06:00","descricao":"Rodagem leve"}'
+```
 
-# 7. Login do atleta
-TOKEN_ATLETA=$(curl -s -X POST http://localhost:8081/auth/login -H "Content-Type: application/json" \
-  -d '{"email":"joao@qualiflying.com","senha":"senha123"}' | jq -r .token)
+Esperado: `201 Created` em cada requisição (prova, plano e treino com `id = 1`).
 
-# 8. Atleta consulta o próprio plano e treinos
-curl -s http://localhost:8082/planos/atleta/1 -H "Authorization: Bearer $TOKEN_ATLETA"
-curl -s http://localhost:8082/treinos/plano/1 -H "Authorization: Bearer $TOKEN_ATLETA"
+**5. Login do atleta** → `<TOKEN_ATLETA>`:
 
-# 9. Atleta registra a sessão realizada (valida o treino no ms-treinamentos via REST Client)
-#    tempo em segundos (2880 s = 48 min) -> paceMedio calculado = 6.0 min/km
-curl -s -X POST http://localhost:8083/sessoes -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN_ATLETA" \
+```bash
+curl -s -X POST http://localhost:8081/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"joao@qualiflying.com","senha":"senha123"}'
+```
+
+Esperado: `200 OK` com `"role":"ATLETA"` e `"usuarioId":1`.
+
+**6. Registro de sessão realizada e resumo consolidado** (`ms-desempenho`) — com `<TOKEN_ATLETA>`:
+
+```bash
+# 6.1 Sessão realizada (o ms-desempenho valida o treino 1 no ms-treinamentos via REST Client)
+#     tempo em segundos: 2880 s = 48 min  ->  paceMedio calculado = 6.0 min/km
+curl -i -X POST http://localhost:8083/sessoes \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <TOKEN_ATLETA>" \
   -d '{"atletaId":1,"treinoId":1,"data":"2027-01-05","distancia":8.0,"tempo":2880,"frequenciaCardiaca":148,"calorias":560,"percepcaoEsforco":5,"observacoes":"Tranquilo"}'
 
-# 10. Resumo e evolução do atleta
-curl -s http://localhost:8083/desempenho/atleta/1/resumo   -H "Authorization: Bearer $TOKEN_ATLETA"
-curl -s http://localhost:8083/desempenho/atleta/1/evolucao -H "Authorization: Bearer $TOKEN_TREINADOR"
+# 6.2 Resumo consolidado de desempenho do atleta 1
+curl -s http://localhost:8083/desempenho/atleta/1/resumo \
+  -H "Authorization: Bearer <TOKEN_ATLETA>"
 ```
 
-> Sem `jq`, copie manualmente o campo `token` da resposta do login.
+Esperado: `201 Created` na sessão (com `paceMedio` calculado) e `200 OK` no resumo, consolidando a sessão
+registrada. O registro de sessão é exclusivo do perfil `ATLETA` (com `<TOKEN_TREINADOR>`: `403`) e o `atletaId`
+deve ser o próprio usuário do token.
 
-Para observar a resiliência, pare o `ms-treinamentos` e repita o passo 9: após as novas tentativas, a resposta
-será `503` com o corpo de erro padronizado.
+Consultas adicionais úteis:
+
+```bash
+curl -s http://localhost:8082/planos/atleta/1               -H "Authorization: Bearer <TOKEN_ATLETA>"
+curl -s http://localhost:8082/treinos/plano/1               -H "Authorization: Bearer <TOKEN_ATLETA>"
+curl -s http://localhost:8083/desempenho/atleta/1/evolucao  -H "Authorization: Bearer <TOKEN_TREINADOR>"
+```
+
+> **Opcional (Linux/macOS/Git Bash com `jq`):** capture os tokens em variáveis e use `$TOKEN_TREINADOR` /
+> `$TOKEN_ATLETA` no lugar dos marcadores:
+>
+> ```bash
+> TOKEN_TREINADOR=$(curl -s -X POST http://localhost:8081/auth/login -H "Content-Type: application/json" \
+>   -d '{"email":"carla@qualiflying.com","senha":"senha123"}' | jq -r .token)
+> TOKEN_ATLETA=$(curl -s -X POST http://localhost:8081/auth/login -H "Content-Type: application/json" \
+>   -d '{"email":"joao@qualiflying.com","senha":"senha123"}' | jq -r .token)
+> ```
 
 ---
 
-## Testes
+## Teste de tolerância a falhas
 
-Cada módulo tem testes `@QuarkusTest` (REST Assured) e testes de unidade. Execute em cada pasta:
+Demonstra o `TreinoGateway` do `ms-desempenho` (`@Timeout` 2000 ms, `@Retry` com 2 novas tentativas e
+`@Fallback`) reagindo à queda do `ms-treinamentos`. Pré-condição: ter executado o
+[roteiro ponta a ponta](#roteiro-de-teste-ponta-a-ponta-api-rest-via-curl) via Docker Compose (passos 1 a 5),
+dispondo de um `<TOKEN_ATLETA>` válido.
+
+**1. Simular a queda do `ms-treinamentos`:**
 
 ```bash
-cd ms-atletas      && ./mvnw test      # Windows: mvnw.cmd test
-cd ms-treinamentos && ./mvnw test
-cd ms-desempenho   && ./mvnw test
+docker compose stop ms-treinamentos
+docker compose ps        # ms-treinamentos não aparece mais como "Up"
 ```
 
-Os testes não exigem os outros serviços no ar: as integrações via REST Client são simuladas
-(`@InjectMock`/Mockito) e os tokens JWT de teste são assinados com a chave privada disponível apenas em
-`src/test/resources` (`%test.smallrye.jwt.sign.key.location`).
+**2. Repetir o registro de sessão** com `<TOKEN_ATLETA>`:
+
+```bash
+curl -i -X POST http://localhost:8083/sessoes \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <TOKEN_ATLETA>" \
+  -d '{"atletaId":1,"treinoId":1,"data":"2027-01-05","distancia":8.0,"tempo":2880,"frequenciaCardiaca":148,"calorias":560,"percepcaoEsforco":5,"observacoes":"Tranquilo"}'
+```
+
+O que acontece:
+
+1. O `ms-desempenho` continua no ar e valida o JWT localmente (chave pública), mas a chamada
+   `GET /treinos/1` ao `ms-treinamentos` falha;
+2. `@Timeout` limita cada tentativa a 2000 ms e `@Retry` faz **mais 2 tentativas** com 200 ms de intervalo;
+3. esgotadas as tentativas, o `@Fallback` (`treinamentosIndisponivel`) registra um log `WARN` e lança
+   `ServicoIndisponivelException`, convertida em **`503 Service Unavailable`**. Nenhuma sessão é gravada.
+
+Resposta esperada:
+
+```http
+HTTP/1.1 503 Service Unavailable
+Content-Type: application/json
+
+{"status":503,"mensagem":"Servico de treinamentos indisponivel; nao foi possivel validar o treino 1","timestamp":"..."}
+```
+
+Log correspondente no `ms-desempenho` (`docker compose logs ms-desempenho`):
+
+```
+WARN  [br.edu.ifr.qua.cli.TreinoGateway] (...) Falha ao consultar ms-treinamentos para treino 1: ...
+```
+
+**3. Restabelecer o serviço:**
+
+```bash
+docker compose start ms-treinamentos
+```
+
+> Como o banco H2 é em memória, o `ms-treinamentos` volta **vazio** após reiniciar. Uma nova sessão para o
+> treino 1 passa então a retornar `422` (treino inexistente, sem retry nem fallback), comprovando que o serviço
+> respondeu. Para voltar ao fluxo completo, recrie prova, plano e treino (passo 4 do roteiro).
+
+O mesmo comportamento pode ser observado na integração `ms-treinamentos → ms-atletas`: com
+`docker compose stop ms-atletas`, o `POST /planos` retorna `503` pelo fallback do `AtletaGateway`.
 
 ---
 
