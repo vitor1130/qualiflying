@@ -1,0 +1,1 @@
+-- Sem dados iniciais: sessoes e resumos de desempenho sao criados via API (POST /sessoes).
