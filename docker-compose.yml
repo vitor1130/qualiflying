@@ -1,0 +1,60 @@
+# =====================================================================
+# Quali Flying - orquestração dos três microsserviços (modo JVM)
+#
+# Pré-requisito: empacotar cada módulo antes do build das imagens, pois o
+# src/main/docker/Dockerfile.jvm copia o conteúdo de target/quarkus-app:
+#   (cd ms-atletas      && ./mvnw package -DskipTests)
+#   (cd ms-treinamentos && ./mvnw package -DskipTests)
+#   (cd ms-desempenho   && ./mvnw package -DskipTests)
+#
+# Depois: docker compose up --build
+# =====================================================================
+name: qualiflying
+
+services:
+  ms-atletas:
+    build:
+      context: ./ms-atletas
+      dockerfile: src/main/docker/Dockerfile.jvm
+    image: qualiflying/ms-atletas-jvm
+    container_name: ms-atletas
+    ports:
+      - "8081:8081"
+    environment:
+      QUARKUS_HTTP_PORT: "8081"
+      JWT_ISSUER: ${JWT_ISSUER:-https://qualiflying.ifrs.edu.br}
+      QUALIFLYING_LOG_LEVEL: ${QUALIFLYING_LOG_LEVEL:-INFO}
+
+  ms-treinamentos:
+    build:
+      context: ./ms-treinamentos
+      dockerfile: src/main/docker/Dockerfile.jvm
+    image: qualiflying/ms-treinamentos-jvm
+    container_name: ms-treinamentos
+    ports:
+      - "8082:8082"
+    environment:
+      QUARKUS_HTTP_PORT: "8082"
+      # REST Client -> ms-atletas pelo nome do serviço na rede do Docker
+      ATLETAS_API_URL: http://ms-atletas:8081
+      JWT_ISSUER: ${JWT_ISSUER:-https://qualiflying.ifrs.edu.br}
+      QUALIFLYING_LOG_LEVEL: ${QUALIFLYING_LOG_LEVEL:-INFO}
+    depends_on:
+      - ms-atletas
+
+  ms-desempenho:
+    build:
+      context: ./ms-desempenho
+      dockerfile: src/main/docker/Dockerfile.jvm
+    image: qualiflying/ms-desempenho-jvm
+    container_name: ms-desempenho
+    ports:
+      - "8083:8083"
+    environment:
+      QUARKUS_HTTP_PORT: "8083"
+      # REST Client -> ms-treinamentos pelo nome do serviço na rede do Docker
+      TREINAMENTOS_API_URL: http://ms-treinamentos:8082
+      JWT_ISSUER: ${JWT_ISSUER:-https://qualiflying.ifrs.edu.br}
+      QUALIFLYING_LOG_LEVEL: ${QUALIFLYING_LOG_LEVEL:-INFO}
+    depends_on:
+      - ms-treinamentos

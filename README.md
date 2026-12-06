@@ -25,6 +25,7 @@ A especificação completa está em [`docs/proposta.md`](docs/proposta.md).
 6. [Observabilidade](#observabilidade)
 7. [Pré-requisitos](#pré-requisitos)
 8. [Como executar](#como-executar)
+   - [Executar com Docker Compose (opcional)](#executar-com-docker-compose-opcional)
 9. [Fluxo rápido com curl](#fluxo-rápido-com-curl)
 10. [Testes](#testes)
 11. [Estrutura de pacotes](#estrutura-de-pacotes)
@@ -251,6 +252,7 @@ Nível padrão `INFO` (global e para `br.edu.ifrs.qualiflying`); para depuraçã
 - **JDK 21** (`java -version`).
 - **Maven não é necessário**: cada módulo inclui o Maven Wrapper (`mvnw` / `mvnw.cmd`).
 - `curl` (opcional, para o fluxo de exemplo) e, no Linux/macOS/Git Bash, `jq` ajuda a extrair o token.
+- **Docker + Docker Compose v2** (opcional, apenas para a [execução via containers](#executar-com-docker-compose-opcional)).
 
 ---
 
@@ -305,6 +307,50 @@ Exemplo (PowerShell):
 ```powershell
 $env:TREINAMENTOS_API_URL="http://localhost:8082"; .\mvnw.cmd quarkus:dev
 ```
+
+### Executar com Docker Compose (opcional)
+
+Como alternativa aos três terminais, o [`docker-compose.yml`](docker-compose.yml) da raiz sobe os três serviços
+em containers, usando o `src/main/docker/Dockerfile.jvm` de cada módulo.
+
+**1. Empacotar os módulos** — o `Dockerfile.jvm` copia o conteúdo de `target/quarkus-app`, que precisa existir
+antes do build das imagens:
+
+```bash
+(cd ms-atletas      && ./mvnw package -DskipTests)
+(cd ms-treinamentos && ./mvnw package -DskipTests)
+(cd ms-desempenho   && ./mvnw package -DskipTests)
+```
+
+```powershell
+foreach ($m in "ms-atletas","ms-treinamentos","ms-desempenho") { Push-Location $m; .\mvnw.cmd package -DskipTests; Pop-Location }
+```
+
+**2. Construir as imagens e subir os containers** (a partir da raiz do projeto):
+
+```bash
+docker compose up --build        # em primeiro plano, com os logs dos três serviços
+docker compose up --build -d     # ou em segundo plano
+docker compose logs -f           # acompanhar os logs
+docker compose down              # parar e remover os containers
+```
+
+As portas publicadas são as mesmas da execução local (`8081`, `8082` e `8083`), então o
+[fluxo rápido com curl](#fluxo-rápido-com-curl) funciona sem alterações. Dentro da rede do Docker, os REST Clients
+usam os **nomes dos serviços** em vez de `localhost`:
+
+| Serviço | Variável | Valor no compose |
+|---|---|---|
+| `ms-treinamentos` | `ATLETAS_API_URL` | `http://ms-atletas:8081` |
+| `ms-desempenho` | `TREINAMENTOS_API_URL` | `http://ms-treinamentos:8082` |
+
+Cada container também recebe `QUARKUS_HTTP_PORT` com a sua porta (o `EXPOSE 8080` do `Dockerfile.jvm` gerado pelo
+Quarkus é apenas informativo). `JWT_ISSUER` e `QUALIFLYING_LOG_LEVEL` são repassados aos três containers e podem ser definidos no shell ou num
+arquivo `.env` na raiz (ex.: `QUALIFLYING_LOG_LEVEL=DEBUG docker compose up`).
+
+> Após alterar o código, rode novamente o `package` do módulo antes de `docker compose up --build`.
+> Para observar a resiliência, use `docker compose stop ms-treinamentos` e repita o passo 9 do fluxo com curl
+> (`docker compose start ms-treinamentos` para voltar).
 
 ---
 
